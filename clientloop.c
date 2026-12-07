@@ -1,4 +1,4 @@
-/* $OpenBSD: clientloop.c,v 1.427 2026/09/16 23:26:41 jsg Exp $ */
+/* $OpenBSD: clientloop.c,v 1.435 2026/11/28 02:23:05 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -127,6 +127,9 @@ extern char *host;
  * instead of SSH_AUTH_SOCK.
  */
 extern char *forward_agent_sock_path;
+
+/* Set if we continued past a host key verification failure (sshconnect.c) */
+extern int hostkey_untrusted;
 
 /*
  * Flag to indicate that we have received a window change signal which has
@@ -351,9 +354,14 @@ client_x11_get_proto(struct ssh *ssh, const char *display,
 			}
 
 			if (timeout == 0) {
-				/* auth doesn't time out */
+				/*
+				 * auth doesn't time out. This must be requested
+				 * explicitly: without a "timeout" argument,
+				 * xauth(1) asks for a cookie that the X server
+				 * purges after 60s of disuse.
+				 */
 				xasprintf(&cmd, "%s -f %s generate %s %s "
-				    "untrusted 2>%s",
+				    "untrusted timeout 0 2>%s",
 				    xauth_path, xauthfile, display,
 				    SSH_X11_PROTO, _PATH_DEVNULL);
 			} else {
@@ -686,6 +694,8 @@ client_wait_until_can_do_something(struct ssh *ssh, struct pollfd **pfdp,
 	struct timespec timeout;
 	int ret, oready;
 	u_int p;
+	uint64_t ibytes;
+	static uint64_t last_ibytes;
 
 	*conn_in_readyp = *conn_out_readyp = 0;
 
@@ -721,8 +731,19 @@ client_wait_until_can_do_something(struct ssh *ssh, struct pollfd **pfdp,
 	set_control_persist_exit_time(ssh);
 	if (control_persist_exit_time > 0)
 		ptimeout_deadline_monotime(&timeout, control_persist_exit_time);
-	if (options.server_alive_interval > 0)
+	if (options.server_alive_interval > 0) {
+		/*
+		 * Only count complete packets that passed their MAC check
+		 * as having heard from the server; raw data on the socket
+		 * is unauthenticated and could have come from anyone.
+		 */
+		ssh_packet_get_bytes(ssh, &ibytes, NULL);
+		if (ibytes != last_ibytes) {
+			schedule_server_alive_check();
+			last_ibytes = ibytes;
+		}
 		ptimeout_deadline_monotime(&timeout, server_alive_time);
+	}
 	if (options.rekey_interval > 0 && !ssh_packet_is_rekeying(ssh)) {
 		ptimeout_deadline_sec(&timeout,
 		    ssh_packet_get_rekey_timeout(ssh));
@@ -794,19 +815,23 @@ client_process_net_input(struct ssh *ssh)
 	 * Read input from the server, and add any such data to the buffer of
 	 * the packet subsystem.
 	 */
-	schedule_server_alive_check();
 	if ((r = ssh_packet_process_read(ssh, connection_in)) == 0)
 		return; /* success */
 	if (r == SSH_ERR_SYSTEM_ERROR) {
 		if (errno == EAGAIN || errno == EINTR || errno == EWOULDBLOCK)
 			return;
-		if (errno == EPIPE) {
-			quit_message("Connection to %s closed by remote host.",
-			    host);
-			return;
-		}
 	}
-	quit_message("Read from remote host %s: %s", host, ssh_err(r));
+	if (r == SSH_ERR_SYSTEM_ERROR && errno == EPIPE)
+		quit_message("Connection to %s closed by remote host.", host);
+	else
+		quit_message("Read from remote host %s: %s", host, ssh_err(r));
+	/*
+	 * The server may send the exit-status ahead of the remainder of the
+	 * session's output, so don't report it if the connection was lost
+	 * before the session completed.
+	 */
+	if (!session_closed && !channel_output_closed(ssh, session_ident))
+		exit_status = -1;
 }
 
 static void
@@ -1068,6 +1093,11 @@ process_cmdline(struct ssh *ssh)
 		}
 		logit("Canceled forwarding.");
 	} else {
+		if (hostkey_untrusted) {
+			logit("Port forwarding is disabled to avoid "
+			    "monster-in-the-middle attacks.");
+			goto out;
+		}
 		/* -R specs can be both dynamic or not, so check both. */
 		if (remote) {
 			if (!parse_forward(&fwd, s, 0, remote) &&
@@ -1320,6 +1350,7 @@ process_escapes(struct ssh *ssh, Channel *c,
 				/* fake EOF on stdin */
 				if ((r = sshbuf_put_u8(bin, 4)) != 0)
 					fatal_fr(r, "sshbuf_put_u8");
+				ssh_proxy_command_forget();
 				return -1;
 			case '?':
 				print_escape_help(berr, efc->escape_char,
@@ -1858,6 +1889,10 @@ client_request_agent(struct ssh *ssh, const char *request_type, int rchan)
 			debug_fr(r, "ssh_get_authentication_socket");
 		return NULL;
 	}
+	if ((sock = channel_fwd_fd(sock)) == -1) {
+		error("Agent forwarding socket: %s", strerror(errno));
+		return NULL;
+	}
 	if ((r = ssh_agent_bind_hostkey(sock, ssh->kex->initial_hostkey,
 	    ssh->kex->session_id, ssh->kex->initial_sig, 1)) == 0)
 		debug_f("bound agent to hostkey");
@@ -2335,7 +2370,10 @@ update_known_hosts(struct hostkeys_update_ctx *ctx)
 	for (i = 0; i < options.num_user_hostfiles; i++) {
 		/*
 		 * NB. keys are only added to hostfiles[0], for the rest we
-		 * just delete the hostname entries.
+		 * just delete the hostname entries. If the keys could not be
+		 * written to hostfiles[0] then leave the remaining files
+		 * untouched, otherwise the host's existing entries there
+		 * would be deleted without being recorded anywhere.
 		 */
 		if (stat(options.user_hostfiles[i], &sb) != 0) {
 			if (errno == ENOENT) {
@@ -2346,6 +2384,8 @@ update_known_hosts(struct hostkeys_update_ctx *ctx)
 				    "inaccessible: %s",
 				    options.user_hostfiles[i], strerror(errno));
 			}
+			if (i == 0)
+				break;
 			continue;
 		}
 		if ((r = hostfile_replace_entries(options.user_hostfiles[i],
@@ -2355,6 +2395,8 @@ update_known_hosts(struct hostkeys_update_ctx *ctx)
 		    options.fingerprint_hash)) != 0) {
 			error_fr(r, "hostfile_replace_entries failed for %s",
 			    options.user_hostfiles[i]);
+			if (i == 0)
+				break;
 		}
 	}
 }

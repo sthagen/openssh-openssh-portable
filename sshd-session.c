@@ -1,4 +1,4 @@
-/* $OpenBSD: sshd-session.c,v 1.26 2026/09/16 00:13:58 djm Exp $ */
+/* $OpenBSD: sshd-session.c,v 1.34 2026/12/06 01:24:14 djm Exp $ */
 /*
  * SSH2 implementation:
  * Privilege Separation:
@@ -219,6 +219,15 @@ grace_alarm_handler(int sig)
 #endif
 		(void)sigaction(SIGTERM, &sa, NULL);
 		kill(0, SIGTERM);
+	} else if (privsep_is_preauth && pmonitor != NULL &&
+	    !pmonitor->m_child_reaped && pmonitor->m_pid > 1) {
+		/*
+		 * The process group signal above does not reach the privsep
+		 * child if we are not the group leader (e.g. started via
+		 * sshd -i by something that didn't setsid()), so kill it
+		 * explicitly by pid.
+		 */
+		kill(pmonitor->m_pid, SIGKILL);
 	}
 	_exit(EXIT_LOGIN_GRACE);
 }
@@ -374,6 +383,7 @@ privsep_postauth(struct ssh *ssh, Authctxt *authctxt)
 	/* New socket pair */
 	monitor_reinit(pmonitor);
 
+	pmonitor->m_child_reaped = 0;
 	pmonitor->m_pid = fork();
 	if (pmonitor->m_pid == -1)
 		fatal("fork of unprivileged child failed");
@@ -423,9 +433,11 @@ get_hostkey_by_type(int type, int nid, int need_private, struct ssh *ssh)
 		case KEY_RSA_CERT:
 		case KEY_ECDSA_CERT:
 		case KEY_ED25519_CERT:
-		case KEY_ECDSA_SK_CERT:
+		case KEY_ECDSA_P256_SK_CERT:
+		case KEY_ECDSA_P384_SK_CERT:
 		case KEY_ED25519_SK_CERT:
 		case KEY_MLDSA44_ED25519_CERT:
+		case KEY_MLDSA87_P384_CERT:
 			key = sensitive_data.host_certificates[i];
 			break;
 		default:
@@ -438,9 +450,11 @@ get_hostkey_by_type(int type, int nid, int need_private, struct ssh *ssh)
 			continue;
 		switch (type) {
 		case KEY_ECDSA:
-		case KEY_ECDSA_SK:
+		case KEY_ECDSA_P256_SK:
+		case KEY_ECDSA_P384_SK:
 		case KEY_ECDSA_CERT:
-		case KEY_ECDSA_SK_CERT:
+		case KEY_ECDSA_P256_SK_CERT:
+		case KEY_ECDSA_P384_SK_CERT:
 			if (key->ecdsa_nid != nid)
 				continue;
 			/* FALLTHROUGH */
@@ -707,6 +721,12 @@ check_ip_options(struct ssh *ssh)
 	if (getpeername(sock_in, (struct sockaddr *)&from,
 	    &fromlen) == -1)
 		return;
+	/*
+	 * IPv4 clients of a dual-stack socket (e.g. inherited via sshd -i)
+	 * appear as IPv4-mapped IPv6 addresses; they are still IPv4
+	 * connections and can carry IPv4 options, so check them too.
+	 */
+	ipv64_normalise_mapped(&from, &fromlen);
 	if (from.ss_family != AF_INET)
 		return;
 	/* XXX IPv6 options? */
@@ -1280,6 +1300,9 @@ main(int ac, char **av)
 
 	ssh_packet_set_timeout(ssh, options.client_alive_interval,
 	    options.client_alive_count_max);
+	/* The key state has preauth QoS; a Match block may have changed it */
+	ssh_packet_set_qos(ssh, options.ip_qos_interactive,
+	    options.ip_qos_bulk);
 
 	/* Try to send all our hostkeys to the client */
 	notify_hostkeys(ssh);
@@ -1335,8 +1358,8 @@ cleanup_exit(int i)
 {
 	if (the_active_state != NULL && the_authctxt != NULL) {
 		do_cleanup(the_active_state, the_authctxt);
-		if (privsep_is_preauth &&
-		    pmonitor != NULL && pmonitor->m_pid > 1) {
+		if (privsep_is_preauth && pmonitor != NULL &&
+		    pmonitor->m_pid > 1 && !pmonitor->m_child_reaped) {
 			debug("Killing privsep child %d", pmonitor->m_pid);
 			if (kill(pmonitor->m_pid, SIGKILL) != 0 &&
 			    errno != ESRCH) {
@@ -1350,10 +1373,13 @@ cleanup_exit(int i)
 	if (the_active_state != NULL && mm_is_monitor())
 		audit_event(the_active_state, SSH_CONNECTION_ABANDON);
 #endif
-	/* Override default fatal exit value when auth was attempted */
-	if (i == 255 && monitor_auth_attempted())
-		_exit(EXIT_AUTH_ATTEMPTED);
+	/*
+	 * Override default fatal exit value when auth was attempted.
+	 * An invalid user takes precedence over a plain auth failure.
+	 */
 	if (i == 255 && monitor_invalid_user())
 		_exit(EXIT_INVALID_USER);
+	if (i == 255 && monitor_auth_attempted())
+		_exit(EXIT_AUTH_ATTEMPTED);
 	_exit(i);
-}
+ }

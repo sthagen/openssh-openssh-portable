@@ -1,4 +1,4 @@
-/* $OpenBSD: auth.c,v 1.165 2026/07/21 06:17:42 djm Exp $ */
+/* $OpenBSD: auth.c,v 1.168 2026/12/05 01:02:15 sthen Exp $ */
 /*
  * Copyright (c) 2000 Markus Friedl.  All rights reserved.
  *
@@ -83,6 +83,7 @@ extern struct sshauthopt *auth_opts;
 
 /* Debugging messages */
 static struct sshbuf *auth_debug;
+#define AUTH_DEBUG_MAX	(64 * 1024)	/* max bytes of messages to retain */
 
 /*
  * Check if the user is allowed to log in via ssh. If user is listed
@@ -273,7 +274,7 @@ auth_log(struct ssh *ssh, int authenticated, int partial,
 		return;
 
 	/* Raise logging level */
-	if (authenticated == 1 ||
+	if (authenticated == 1 || partial == 1 ||
 	    !authctxt->valid ||
 	    authctxt->failures >= options.max_authtries / 2 ||
 	    strcmp(method, "password") == 0)
@@ -597,9 +598,14 @@ auth_debug_add(const char *fmt,...)
 	vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 	debug3("%s", buf);
-	if (auth_debug != NULL)
-		if ((r = sshbuf_put_cstring(auth_debug, buf)) != 0)
-			fatal_fr(r, "sshbuf_put_cstring");
+	/*
+	 * Messages accumulate until authentication succeeds and many
+	 * originate from user-controlled files, so bound their total size.
+	 */
+	if (auth_debug == NULL || sshbuf_len(auth_debug) >= AUTH_DEBUG_MAX)
+		return;
+	if ((r = sshbuf_put_cstring(auth_debug, buf)) != 0)
+		fatal_fr(r, "sshbuf_put_cstring");
 }
 
 void
@@ -755,14 +761,15 @@ auth_log_authopts(const char *loc, const struct sshauthopt *opts, int do_remote)
 int
 auth_activate_options(struct ssh *ssh, struct sshauthopt *opts)
 {
-	struct sshauthopt *old = auth_opts;
+	struct sshauthopt *old = auth_opts, *merged;
 	const char *emsg = NULL;
 
 	debug_f("setting new authentication options");
-	if ((auth_opts = sshauthopt_merge(old, opts, &emsg)) == NULL) {
+	if ((merged = sshauthopt_merge(old, opts, &emsg)) == NULL) {
 		error("Inconsistent authentication options: %s", emsg);
 		return -1;
 	}
+	auth_opts = merged;
 	sshauthopt_free(old);
 	return 0;
 }

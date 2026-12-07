@@ -1,4 +1,4 @@
-/* $OpenBSD: auth-krb5.c,v 1.26 2026/02/08 19:54:31 dtucker Exp $ */
+/* $OpenBSD: auth-krb5.c,v 1.28 2026/11/25 20:07:42 djm Exp $ */
 /*
  *    Kerberos v5 authentication and ticket-passing routines.
  *
@@ -74,6 +74,7 @@ auth_krb5_password(Authctxt *authctxt, const char *password)
 #ifndef HEIMDAL
 	krb5_creds creds;
 	krb5_principal server;
+	krb5_verify_init_creds_opt vopt;
 #endif
 	krb5_error_code problem;
 	krb5_ccache ccache = NULL;
@@ -150,8 +151,15 @@ auth_krb5_password(Authctxt *authctxt, const char *password)
 		goto out;
 
 	restore_uid();
+	/*
+	 * Require the KDC to prove itself against the host keytab; by
+	 * default libkrb5 silently skips this when the keytab is missing
+	 * or has no key for the server principal.
+	 */
+	krb5_verify_init_creds_opt_init(&vopt);
+	krb5_verify_init_creds_opt_set_ap_req_nofail(&vopt, 1);
 	problem = krb5_verify_init_creds(authctxt->krb5_ctx, &creds, server,
-	    NULL, NULL, NULL);
+	    NULL, NULL, &vopt);
 	krb5_free_principal(authctxt->krb5_ctx, server);
 	temporarily_use_uid(authctxt->pw);
 	if (problem)
@@ -225,9 +233,14 @@ krb5_cleanup_proc(Authctxt *authctxt)
 {
 	debug("krb5_cleanup_proc called");
 	if (authctxt->krb5_fwd_ccache) {
+		temporarily_use_uid(authctxt->pw);
 		krb5_cc_destroy(authctxt->krb5_ctx, authctxt->krb5_fwd_ccache);
+		restore_uid();
 		authctxt->krb5_fwd_ccache = NULL;
 	}
+	authctxt->krb5_ticket_file = NULL;
+	free(authctxt->krb5_ccname);
+	authctxt->krb5_ccname = NULL;
 	if (authctxt->krb5_user) {
 		krb5_free_principal(authctxt->krb5_ctx, authctxt->krb5_user);
 		authctxt->krb5_user = NULL;

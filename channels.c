@@ -1,4 +1,4 @@
-/* $OpenBSD: channels.c,v 1.470 2026/09/16 06:23:15 djm Exp $ */
+/* $OpenBSD: channels.c,v 1.494 2026/11/29 09:52:34 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -44,6 +44,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <sys/socket.h>
 #include <sys/queue.h>
@@ -62,7 +63,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef WITH_ASR
+#include <asr.h>
+#endif
 
 #include "xmalloc.h"
 #include "ssh.h"
@@ -77,12 +83,17 @@
 #include "canohost.h"
 #include "pathnames.h"
 #include "match.h"
+#include "utf8.h"
 
 /* XXX remove once we're satisfied there's no lurking bugs */
 /* #define DEBUG_CHANNEL_POLL 1 */
 
 /* -- agent forwarding */
 #define	NUM_SOCKS	10
+
+/* -- forwarded connections */
+/* Number of file descriptors that forwarded connections must leave free */
+#define CHANNEL_RESERVED_FDS	32
 
 /* -- X11 forwarding */
 /* X11 port for display :0 */
@@ -116,6 +127,12 @@ struct channel_connect {
 	char *host;
 	int port;
 	struct addrinfo *ai, *aitop;
+#ifdef WITH_ASR
+	struct asr_query *query;
+	int resolve_fd;
+	int resolve_events;
+	double resolve_deadline;
+#endif
 };
 
 /*
@@ -217,6 +234,10 @@ struct ssh_channels {
 	char *bulk_classifier_tty, *bulk_classifier_notty;
 	/* Number of active bulk channels (set by channel_handler) */
 	u_int nbulk;
+
+	/* ratelimiting of forwarding refusals to avoid unlimited logspam */
+	struct log_ratelimit_ctx log_ratelimit;
+	int log_ratelimit_init_done;
 };
 
 /* helper */
@@ -225,6 +246,7 @@ static const char *channel_rfwd_bind_host(const char *listen_host);
 
 /* non-blocking connect helpers */
 static int connect_next(struct ssh *, struct channel_connect *);
+static void channel_connect_failed(struct ssh *, Channel *, const char *);
 static Channel *rdynamic_connect_prepare(struct ssh *, char *, char *);
 static int rdynamic_connect_finish(struct ssh *, Channel *);
 
@@ -313,6 +335,10 @@ channel_lookup(struct ssh *ssh, int id)
 static void
 free_connect_ctx(struct channel_connect *cctx)
 {
+#ifdef WITH_ASR
+	if (cctx->query != NULL)
+		asr_abort(cctx->query);
+#endif
 	free(cctx->host);
 	if (cctx->aitop) {
 		if (cctx->aitop->ai_family == AF_UNIX)
@@ -328,6 +354,9 @@ channel_free_connect_ctx(Channel *c)
 {
 	if (c == NULL || c->connect_ctx == NULL)
 		return;
+	c->pfds[4] = -1;
+	c->io_want &= ~SSH_CHAN_IO_RESOLVE;
+	c->io_ready &= ~SSH_CHAN_IO_RESOLVE;
 	free_connect_ctx(c->connect_ctx);
 	free(c->connect_ctx);
 	c->connect_ctx = NULL;
@@ -582,6 +611,8 @@ channel_new(struct ssh *ssh, char *ctype, int type, int rfd, int wfd, int efd,
 	}
 	/* Initialize and return new channel. */
 	c = sc->channels[found] = xcalloc(1, sizeof(Channel));
+	for (i = 0; i < sizeof(c->pfds) / sizeof(c->pfds[0]); i++)
+		c->pfds[i] = -1;
 	if ((c->input = sshbuf_new()) == NULL ||
 	    (c->output = sshbuf_new()) == NULL ||
 	    (c->extended = sshbuf_new()) == NULL)
@@ -601,6 +632,9 @@ channel_new(struct ssh *ssh, char *ctype, int type, int rfd, int wfd, int efd,
 	c->ctl_chan = -1;
 	c->delayed = 1;		/* prevent call to channel_post handler */
 	c->inactive_deadline = lookup_timeout(ssh, c->ctype);
+	/* channels created open/opening need a last used time for timeouts */
+	if (type == SSH_CHANNEL_OPEN || type == SSH_CHANNEL_OPENING)
+		channel_set_used_time(ssh, c);
 	TAILQ_INIT(&c->status_confirms);
 	channel_classify(ssh, c);
 	debug("channel %d: new %s [%s] (inactive timeout: %f)",
@@ -805,6 +839,34 @@ mux_remove_remote_forwardings(struct ssh *ssh, Channel *c)
 	}
 }
 
+/*
+ * Remove the socket file of a Unix domain forwarding listener, unless it has
+ * since been replaced by someone else's (e.g. via StreamLocalBindUnlink).
+ * Must be called before the listener socket is closed: the bound socket
+ * keeps the file's inode from being reused, and a forked child that has
+ * already closed its copy of the listener must not remove a file that is
+ * still in use by its parent.
+ */
+static void
+channel_unlink_listener(Channel *c)
+{
+	struct stat st;
+
+	if ((c->type != SSH_CHANNEL_UNIX_LISTENER &&
+	    c->type != SSH_CHANNEL_RUNIX_LISTENER) ||
+	    c->sock == -1 || c->listening_addr == NULL)
+		return;
+	if (lstat(c->listening_addr, &st) != 0 || !S_ISSOCK(st.st_mode) ||
+	    st.st_dev != c->listening_dev || st.st_ino != c->listening_ino)
+		return;
+	if (unlink(c->listening_addr) != 0) {
+		error_f("unlink \"%s\": %s", c->listening_addr,
+		    strerror(errno));
+		return;
+	}
+	debug3_f("removed socket %s", c->listening_addr);
+}
+
 /* Free the channel and close its fd/socket. */
 void
 channel_free(struct ssh *ssh, Channel *c)
@@ -824,9 +886,18 @@ channel_free(struct ssh *ssh, Channel *c)
 		    other->type == SSH_CHANNEL_MUX_PROXY &&
 		    other->mux_ctx == c) {
 			other->mux_ctx = NULL;
-			other->type = SSH_CHANNEL_OPEN;
-			other->istate = CHAN_INPUT_CLOSED;
 			other->ostate = CHAN_OUTPUT_CLOSED;
+			if (other->have_remote_id) {
+				other->type = SSH_CHANNEL_OPEN;
+				other->istate = CHAN_INPUT_CLOSED;
+			} else {
+				/*
+				 * Peer hasn't answered the open yet, so we
+				 * can't send a close until it does.
+				 */
+				other->type = SSH_CHANNEL_OPENING;
+				other->istate = CHAN_INPUT_WAIT_DRAIN;
+			}
 		}
 	}
 	debug("channel %d: free: %s, nchannels %u", c->self,
@@ -847,6 +918,7 @@ channel_free(struct ssh *ssh, Channel *c)
 		free(s);
 	}
 
+	channel_unlink_listener(c);
 	channel_close_fds(ssh, c);
 	sshbuf_free(c->input);
 	sshbuf_free(c->output);
@@ -932,9 +1004,12 @@ channel_close_all(struct ssh *ssh)
 {
 	u_int i;
 
-	for (i = 0; i < ssh->chanctxt->channels_alloc; i++)
-		if (ssh->chanctxt->channels[i] != NULL)
+	for (i = 0; i < ssh->chanctxt->channels_alloc; i++) {
+		if (ssh->chanctxt->channels[i] != NULL) {
+			channel_free_connect_ctx(ssh->chanctxt->channels[i]);
 			channel_close_fds(ssh, ssh->chanctxt->channels[i]);
+		}
+	}
 }
 
 /*
@@ -956,6 +1031,7 @@ channel_stop_listening(struct ssh *ssh)
 			case SSH_CHANNEL_X11_LISTENER:
 			case SSH_CHANNEL_UNIX_LISTENER:
 			case SSH_CHANNEL_RUNIX_LISTENER:
+				channel_unlink_listener(c);
 				channel_close_fd(ssh, c, &c->sock);
 				channel_free(ssh, c);
 				break;
@@ -1017,6 +1093,15 @@ channel_still_open(struct ssh *ssh)
 		case SSH_CHANNEL_LARVAL:
 			continue;
 		case SSH_CHANNEL_OPENING:
+			/*
+			 * An open that the peer has left unanswered for
+			 * longer than the channel's inactivity timeout no
+			 * longer counts as an open channel.
+			 */
+			if (channel_get_expiry(ssh, c) != 0 &&
+			    monotime_double() >= channel_get_expiry(ssh, c))
+				continue;
+			return 1;
 		case SSH_CHANNEL_OPEN:
 		case SSH_CHANNEL_RDYNAMIC_FINISH:
 		case SSH_CHANNEL_X11_OPEN:
@@ -1059,6 +1144,9 @@ channel_find_open(struct ssh *ssh)
 		c = ssh->chanctxt->channels[i];
 		if (c == NULL || !c->have_remote_id)
 			continue;
+		/* peer will not reply to requests on a channel being closed */
+		if ((c->flags & (CHAN_CLOSE_SENT|CHAN_CLOSE_RCVD)) != 0)
+			continue;
 		switch (c->type) {
 		case SSH_CHANNEL_CLOSED:
 		case SSH_CHANNEL_DYNAMIC:
@@ -1088,6 +1176,22 @@ channel_find_open(struct ssh *ssh)
 		}
 	}
 	return -1;
+}
+
+/*
+ * Returns non-zero if the channel is closed or has completed its
+ * pre-close drain.
+ */
+int
+channel_output_closed(struct ssh *ssh, int id)
+{
+	Channel *c;
+
+	if (id == -1 || (c = channel_by_id(ssh, id)) == NULL)
+		return 0;
+	return c->ostate == CHAN_OUTPUT_CLOSED ||
+	    (c->ostate == CHAN_OUTPUT_WAIT_DRAIN &&
+	    sshbuf_len(c->output) == 0 && !CHANNEL_EFD_OUTPUT_ACTIVE(c));
 }
 
 /* Returns the state of the channel's extended usage flag */
@@ -1141,8 +1245,8 @@ channel_open_message(struct ssh *ssh)
 	struct sshbuf *buf;
 	Channel *c;
 	u_int i;
-	int r;
-	char *cp, *ret;
+	int r, w;
+	char *cp, *name, *ret;
 
 	if ((buf = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new");
@@ -1175,12 +1279,23 @@ channel_open_message(struct ssh *ssh)
 		case SSH_CHANNEL_X11_OPEN:
 		case SSH_CHANNEL_MUX_PROXY:
 		case SSH_CHANNEL_MUX_CLIENT:
+			/*
+			 * The remote name may have been supplied by the
+			 * peer; don't let embedded newlines or control
+			 * characters mess up the display.
+			 */
+			w = INT_MAX;
+			asmprintf(&name, INT_MAX, &w, "%s", c->remote_name);
+			if (name == NULL)
+				fatal_f("asmprintf failed");
 			cp = channel_format_status(c);
 			if ((r = sshbuf_putf(buf, "  #%d %.300s (%s)\r\n",
-			    c->self, c->remote_name, cp)) != 0) {
+			    c->self, name, cp)) != 0) {
+				free(name);
 				free(cp);
 				fatal_fr(r, "sshbuf_putf");
 			}
+			free(name);
 			free(cp);
 			continue;
 		default:
@@ -1369,6 +1484,12 @@ channel_pre_listener(struct ssh *ssh, Channel *c)
 static void
 channel_pre_connecting(struct ssh *ssh, Channel *c)
 {
+#ifdef WITH_ASR
+	if (c->connect_ctx != NULL && c->connect_ctx->query != NULL) {
+		c->io_want = c->connect_ctx->resolve_events;
+		return;
+	}
+#endif
 	debug3("channel %d: waiting for connection", c->self);
 	c->io_want = SSH_CHAN_IO_SOCK_W;
 }
@@ -1495,6 +1616,16 @@ void
 channel_force_close(struct ssh *ssh, Channel *c, int abandon)
 {
 	debug3_f("channel %d: forcibly closing", c->self);
+	if (c->connect_ctx != NULL) {
+		if (c->type == SSH_CHANNEL_CONNECTING &&
+		    (c->flags & CHAN_CLOSE_RCVD) == 0) {
+			channel_connect_failed(ssh, c, "Connection cancelled");
+			return;
+		}
+		channel_free_connect_ctx(c);
+		channel_close_fds(ssh, c);
+		c->type = SSH_CHANNEL_OPEN;
+	}
 	if (c->istate == CHAN_INPUT_OPEN)
 		chan_read_failed(ssh, c);
 	if (c->istate == CHAN_INPUT_WAIT_DRAIN) {
@@ -1533,6 +1664,15 @@ channel_pre_x11_open(struct ssh *ssh, Channel *c)
 		    "authentication.");
 		debug2("X11 rejected %d i%d/o%d",
 		    c->self, c->istate, c->ostate);
+		channel_force_close(ssh, c, 0);
+	} else if (c->ostate == CHAN_OUTPUT_WAIT_DRAIN) {
+		/*
+		 * EOF or close received before the initial packet was
+		 * complete. No more data will be accepted to complete it
+		 * and nothing else will drain the output buffer.
+		 */
+		debug2("channel %d: X11 connection closed before initial "
+		    "packet was complete", c->self);
 		channel_force_close(ssh, c, 0);
 	}
 }
@@ -1709,7 +1849,7 @@ channel_decode_socks5(Channel *c, struct sshbuf *input, struct sshbuf *output)
 	uint16_t dest_port;
 	char dest_addr[255+1], ntop[INET6_ADDRSTRLEN];
 	u_int af;
-	int r, success = -1;;
+	int r, success = -1;
 	struct sshbuf *b = NULL;
 
 	debug2("channel %d: decode socks5 %s", c->self,
@@ -1733,8 +1873,11 @@ channel_decode_socks5(Channel *c, struct sshbuf *input, struct sshbuf *output)
 		success = socks_decode_error(c, r, __func__, "version");
 		goto out;
 	}
-	if (socks_ver != 5) /* shouldn't happen */
-		fatal_fr(r, "channel %d: internal error: not socks5", c->self);
+	if (socks_ver != 5) {
+		error_f("channel %d: SOCKS5 request with bad version %d",
+		    c->self, socks_ver);
+		goto out;
+	}
 
 	/* Parse SOCKS5 request header */
 	debug2("channel %d: socks5 post auth", c->self);
@@ -1905,8 +2048,8 @@ channel_before_prepare_io_rdynamic(struct ssh *ssh, Channel *c)
 	have = sshbuf_len(c->output);
 	debug2("channel %d: pre_rdynamic: have %d", c->self, have);
 	/* sshbuf_dump(c->output, stderr); */
-	/* EOF received */
-	if (c->flags & CHAN_EOF_RCVD) {
+	/* EOF or close received */
+	if ((c->flags & (CHAN_EOF_RCVD|CHAN_CLOSE_RCVD)) != 0) {
 		if ((r = sshbuf_consume(c->output, have)) != 0)
 			fatal_fr(r, "channel %d: consume", c->self);
 		rdynamic_close(ssh, c);
@@ -1952,6 +2095,37 @@ channel_before_prepare_io_rdynamic(struct ssh *ssh, Channel *c)
 	}
 }
 
+/*
+ * Forwarded connections are initiated by parties that we don't necessarily
+ * trust (e.g. anyone who can reach a listener) and may stay open for as long
+ * as they please, so don't let them exhaust the file descriptors of this
+ * process: some must remain available for things like the mux listener,
+ * new sessions and their fds. As descriptors are allocated lowest-first,
+ * it is sufficient to refuse those that fall in the reserved range at the
+ * top. Takes the result of accept(2)/socket(2) and returns it unchanged
+ * unless it is such a descriptor, in which case it is closed and -1 is
+ * returned with errno set as if the limit had been reached.
+ */
+int
+channel_fwd_fd(int fd)
+{
+	long maxfd = -1;
+#ifdef RLIMIT_NOFILE
+	struct rlimit rlim;
+
+	if (getrlimit(RLIMIT_NOFILE, &rlim) == 0 &&
+	    rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur <= LONG_MAX)
+		maxfd = (long)rlim.rlim_cur;
+#endif
+	if (fd == -1 || maxfd <= CHANNEL_RESERVED_FDS ||
+	    fd < maxfd - CHANNEL_RESERVED_FDS)
+		return fd;
+	debug2_f("fd %d in reserved range (limit %ld), refusing", fd, maxfd);
+	close(fd);
+	errno = EMFILE;
+	return -1;
+}
+
 /* This is our fake X11 server socket. */
 static void
 channel_post_x11_listener(struct ssh *ssh, Channel *c)
@@ -1967,7 +2141,8 @@ channel_post_x11_listener(struct ssh *ssh, Channel *c)
 
 	debug("X11 connection requested.");
 	addrlen = sizeof(addr);
-	newsock = accept(c->sock, (struct sockaddr *)&addr, &addrlen);
+	newsock = channel_fwd_fd(accept(c->sock, (struct sockaddr *)&addr,
+	    &addrlen));
 	if (c->single_connection) {
 		oerrno = errno;
 		debug2("single_connection: closing X11 listener.");
@@ -2098,14 +2273,15 @@ channel_post_port_listener(struct ssh *ssh, Channel *c)
 		rtype = "direct-streamlocal@openssh.com";
 	} else if (c->host_port == 0) {
 		nextstate = SSH_CHANNEL_DYNAMIC;
-		rtype = "dynamic-tcpip";
+		rtype = "direct-tcpip";
 	} else {
 		nextstate = SSH_CHANNEL_OPENING;
 		rtype = "direct-tcpip";
 	}
 
 	addrlen = sizeof(addr);
-	newsock = accept(c->sock, (struct sockaddr *)&addr, &addrlen);
+	newsock = channel_fwd_fd(accept(c->sock, (struct sockaddr *)&addr,
+	    &addrlen));
 	if (newsock == -1) {
 		if (errno != EINTR && errno != EWOULDBLOCK &&
 		    errno != ECONNABORTED)
@@ -2146,7 +2322,8 @@ channel_post_auth_listener(struct ssh *ssh, Channel *c)
 		return;
 
 	addrlen = sizeof(addr);
-	newsock = accept(c->sock, (struct sockaddr *)&addr, &addrlen);
+	newsock = channel_fwd_fd(accept(c->sock, (struct sockaddr *)&addr,
+	    &addrlen));
 	if (newsock == -1) {
 		error("accept from auth socket: %.100s", strerror(errno));
 		if (errno == EMFILE || errno == ENFILE)
@@ -2163,11 +2340,90 @@ channel_post_auth_listener(struct ssh *ssh, Channel *c)
 		fatal_fr(r, "channel %i", c->self);
 }
 
+#ifdef WITH_ASR
+/* Returns -1 on failure, 0 while pending, or 1 with addresses available. */
+static int
+connect_resolve(struct channel_connect *cctx, const char **errmsg)
+{
+	struct asr_result ar;
+
+	if (asr_run(cctx->query, &ar) == 0) {
+		cctx->resolve_fd = ar.ar_fd;
+		cctx->resolve_events = ar.ar_cond == ASR_WANT_READ ?
+		    SSH_CHAN_IO_RESOLVE_R : SSH_CHAN_IO_RESOLVE_W;
+		cctx->resolve_deadline = ar.ar_timeout < 0 ? 0 :
+		    monotime_double() + ar.ar_timeout / 1000.0;
+		return 0;
+	}
+	/* asr_run() has freed the query, including its descriptor. */
+	cctx->query = NULL;
+	cctx->resolve_fd = -1;
+	cctx->resolve_events = 0;
+	cctx->resolve_deadline = 0;
+	if (ar.ar_gai_errno != 0) {
+		errno = ar.ar_errno;
+		*errmsg = ssh_gai_strerror(ar.ar_gai_errno);
+		return -1;
+	}
+	cctx->ai = cctx->aitop = ar.ar_addrinfo;
+	return 1;
+}
+#endif
+
+static void
+channel_connect_failed(struct ssh *ssh, Channel *c, const char *errmsg)
+{
+	int r;
+
+	channel_free_connect_ctx(c);
+	channel_close_fds(ssh, c);
+	if (c->type == SSH_CHANNEL_RDYNAMIC_FINISH) {
+		rdynamic_close(ssh, c);
+		return;
+	}
+	if ((r = sshpkt_start(ssh, SSH2_MSG_CHANNEL_OPEN_FAILURE)) != 0 ||
+	    (r = sshpkt_put_u32(ssh, c->remote_id)) != 0 ||
+	    (r = sshpkt_put_u32(ssh, SSH2_OPEN_CONNECT_FAILED)) != 0 ||
+	    (r = sshpkt_put_cstring(ssh, errmsg)) != 0 ||
+	    (r = sshpkt_put_cstring(ssh, "")) != 0 ||
+	    (r = sshpkt_send(ssh)) != 0)
+		fatal_fr(r, "channel %i: failure", c->self);
+	chan_mark_dead(ssh, c);
+}
+
 static void
 channel_post_connecting(struct ssh *ssh, Channel *c)
 {
 	int err = 0, sock, isopen, r;
 	socklen_t sz = sizeof(err);
+#ifdef WITH_ASR
+	const char *errmsg = NULL;
+	struct channel_connect *cctx = c->connect_ctx;
+
+	if (cctx != NULL && cctx->query != NULL) {
+		if ((c->io_ready & SSH_CHAN_IO_RESOLVE) == 0 &&
+		    (cctx->resolve_deadline == 0 ||
+		    monotime_double() < cctx->resolve_deadline))
+			return;
+		if (!c->have_remote_id)
+			fatal_f("channel %d: no remote id", c->self);
+		if ((r = connect_resolve(cctx, &errmsg)) == 0)
+			return;
+		c->pfds[4] = -1;
+		c->io_want &= ~SSH_CHAN_IO_RESOLVE;
+		c->io_ready &= ~SSH_CHAN_IO_RESOLVE;
+		if (r == -1) {
+			error("connect_to %.100s: unknown host (%s)",
+			    cctx->host, errmsg);
+			channel_connect_failed(ssh, c, errmsg);
+		} else if ((sock = connect_next(ssh, cctx)) == -1)
+			channel_connect_failed(ssh, c, strerror(errno));
+		else
+			channel_register_fds(ssh, c, sock, sock, -1, 0, 1, 0);
+		/* The new socket has not been polled, even if its fd was reused. */
+		return;
+	}
+#endif
 
 	if ((c->io_ready & SSH_CHAN_IO_SOCK_W) == 0)
 		return;
@@ -2191,6 +2447,9 @@ channel_post_connecting(struct ssh *ssh, Channel *c)
 		channel_free_connect_ctx(c);
 		c->type = SSH_CHANNEL_OPEN;
 		channel_set_used_time(ssh, c);
+		/* EOF may have arrived before we had a socket to shut down. */
+		if (c->ostate == CHAN_OUTPUT_CLOSED)
+			(void)shutdown(c->sock, SHUT_WR);
 		if (isopen) {
 			/* no message necessary */
 		} else {
@@ -2216,21 +2475,8 @@ channel_post_connecting(struct ssh *ssh, Channel *c)
 		/* Exhausted all addresses for this destination */
 		error("connect_to %.100s port %d: failed.",
 		    c->connect_ctx->host, c->connect_ctx->port);
-		channel_free_connect_ctx(c);
-		if (isopen) {
-			rdynamic_close(ssh, c);
-		} else {
-			if ((r = sshpkt_start(ssh,
-			    SSH2_MSG_CHANNEL_OPEN_FAILURE)) != 0 ||
-			    (r = sshpkt_put_u32(ssh, c->remote_id)) != 0 ||
-			    (r = sshpkt_put_u32(ssh,
-			    SSH2_OPEN_CONNECT_FAILED)) != 0 ||
-			    (r = sshpkt_put_cstring(ssh, strerror(err))) != 0 ||
-			    (r = sshpkt_put_cstring(ssh, "")) != 0 ||
-			    (r = sshpkt_send(ssh)) != 0)
-				fatal_fr(r, "channel %i: failure", c->self);
-			chan_mark_dead(ssh, c);
-		}
+		channel_connect_failed(ssh, c, strerror(err));
+		return;
 	}
 
 	/* New non-blocking connection in progress */
@@ -2254,7 +2500,7 @@ channel_handle_rfd(struct ssh *ssh, Channel *c)
 
 	force = c->isatty && c->detach_close && c->istate != CHAN_INPUT_CLOSED;
 
-	if (!force && (c->io_ready & SSH_CHAN_IO_RFD) == 0)
+	if (c->rfd == -1 || (!force && (c->io_ready & SSH_CHAN_IO_RFD) == 0))
 		return 1;
 	if ((avail = sshbuf_avail(c->input)) == 0)
 		return 1; /* Shouldn't happen */
@@ -2362,9 +2608,10 @@ channel_handle_wfd(struct ssh *ssh, Channel *c)
 		free(data);
 		if (len == -1 && (errno == EINTR || errno == EAGAIN ||
 		    errno == EWOULDBLOCK))
-			return 1;
+			goto out;
 		if (len <= 0)
 			goto write_fail;
+		channel_set_used_time(ssh, c);
 		goto out;
 	}
 
@@ -2493,7 +2740,19 @@ channel_handle_efd(struct ssh *ssh, Channel *c)
 static int
 channel_check_window(struct ssh *ssh, Channel *c)
 {
+	u_int excess;
 	int r;
+
+	/*
+	 * Data that the peer sent beyond the advertised window was never
+	 * charged against it, so don't hand back window for consuming it.
+	 * The excess is forgiven as it drains from the buffer instead.
+	 */
+	if (c->local_window_exceeded != 0) {
+		excess = MINIMUM(c->local_consumed, c->local_window_exceeded);
+		c->local_consumed -= excess;
+		c->local_window_exceeded -= excess;
+	}
 
 	if (c->type == SSH_CHANNEL_OPEN &&
 	    !(c->flags & (CHAN_CLOSE_SENT|CHAN_CLOSE_RCVD)) &&
@@ -2731,6 +2990,19 @@ channel_garbage_collect(struct ssh *ssh, Channel *c)
 
 enum channel_table { CHAN_PRE, CHAN_POST };
 
+static int
+channel_can_enqueue_during_rekey(struct ssh *ssh, const Channel *c)
+{
+	if (!ssh_packet_can_enqueue(ssh))
+		return 0;
+	/* Mux channels must continue to run so their exits can be noted. */
+	if (c->type == SSH_CHANNEL_OPEN ||
+	    c->type == SSH_CHANNEL_MUX_CLIENT ||
+	    c->type == SSH_CHANNEL_MUX_LISTENER)
+		return 1;
+	return 0;
+}
+
 static void
 channel_handler(struct ssh *ssh, int table, struct timespec *timeout)
 {
@@ -2748,14 +3020,28 @@ channel_handler(struct ssh *ssh, int table, struct timespec *timeout)
 		/* Count open channels in bulk state */
 		if (c->type == SSH_CHANNEL_OPEN && c->bulk)
 			sc->nbulk++;
-		/* Try to keep IO going while rekeying */
-		if (ssh_packet_is_rekeying(ssh) && c->type != SSH_CHANNEL_OPEN)
+		/*
+		 * During rekey, keep I/O going on open channels until
+		 * the packet queue reaches its soft limit.
+		 */
+		if (ssh_packet_is_rekeying(ssh) &&
+		    !channel_can_enqueue_during_rekey(ssh, c))
 			continue;
 		if (c->delayed) {
 			if (table == CHAN_PRE)
 				c->delayed = 0;
 			else
 				continue;
+		}
+		/*
+		 * The timeout of an unanswered open must interrupt poll() too.
+		 * The channel remains after it has expired, so a deadline that
+		 * has passed must not be set again.
+		 */
+		if (timeout != NULL && c->type == SSH_CHANNEL_OPENING &&
+		    channel_get_expiry(ssh, c) > now) {
+			ptimeout_deadline_monotime_double(timeout,
+			    channel_get_expiry(ssh, c));
 		}
 		if (ftab[c->type] != NULL) {
 			if (table == CHAN_PRE && c->type == SSH_CHANNEL_OPEN &&
@@ -2770,11 +3056,19 @@ channel_handler(struct ssh *ssh, int table, struct timespec *timeout)
 			} else if (c->notbefore <= now) {
 				/* Run handlers that are not paused. */
 				(*ftab[c->type])(ssh, c);
+#ifdef WITH_ASR
+				if (timeout != NULL && c->connect_ctx != NULL &&
+				    c->connect_ctx->query != NULL &&
+				    c->connect_ctx->resolve_deadline != 0) {
+					ptimeout_deadline_monotime_double(timeout,
+					    c->connect_ctx->resolve_deadline);
+				}
+#endif
 				/* inactivity timeouts must interrupt poll() */
 				if (timeout != NULL &&
 				    c->type == SSH_CHANNEL_OPEN &&
 				    channel_get_expiry(ssh, c) != 0) {
-					ptimeout_deadline_monotime(timeout,
+					ptimeout_deadline_monotime_double(timeout,
 					    channel_get_expiry(ssh, c));
 				}
 			} else if (timeout != NULL) {
@@ -2782,7 +3076,7 @@ channel_handler(struct ssh *ssh, int table, struct timespec *timeout)
 				 * Arrange for poll() wakeup when channel pause
 				 * timer expires.
 				 */
-				ptimeout_deadline_monotime(timeout,
+				ptimeout_deadline_monotime_double(timeout,
 				    c->notbefore);
 			}
 		}
@@ -2817,11 +3111,11 @@ dump_channel_poll(const char *func, const char *what, Channel *c,
     u_int pollfd_offset, struct pollfd *pfd)
 {
 #ifdef DEBUG_CHANNEL_POLL
-	debug3("%s: channel %d: %s r%d w%d e%d s%d c->pfds [ %d %d %d %d ] "
+	debug3("%s: channel %d: %s r%d w%d e%d s%d c->pfds [ %d %d %d %d %d ] "
 	    "io_want 0x%02x io_ready 0x%02x pfd[%u].fd=%d "
 	    "pfd.ev 0x%02x pfd.rev 0x%02x", func, c->self, what,
 	    c->rfd, c->wfd, c->efd, c->sock,
-	    c->pfds[0], c->pfds[1], c->pfds[2], c->pfds[3],
+	    c->pfds[0], c->pfds[1], c->pfds[2], c->pfds[3], c->pfds[4],
 	    c->io_want, c->io_ready,
 	    pollfd_offset, pfd->fd, pfd->events, pfd->revents);
 #endif
@@ -2832,16 +3126,17 @@ static void
 channel_prepare_pollfd(Channel *c, u_int *next_pollfd,
     struct pollfd *pfd, u_int npfd)
 {
-	u_int ev, p = *next_pollfd;
+	u_int i, ev, p = *next_pollfd;
 
 	if (c == NULL)
 		return;
-	if (p + 4 > npfd) {
+	if (p + CHANNEL_ENTRY_NPOLLFD > npfd) {
 		/* Shouldn't happen */
 		fatal_f("channel %d: bad pfd offset %u (max %u)",
 		    c->self, p, npfd);
 	}
-	c->pfds[0] = c->pfds[1] = c->pfds[2] = c->pfds[3] = -1;
+	for (i = 0; i < sizeof(c->pfds) / sizeof(c->pfds[0]); i++)
+		c->pfds[i] = -1;
 	/*
 	 * prepare c->rfd
 	 *
@@ -2927,6 +3222,18 @@ channel_prepare_pollfd(Channel *c, u_int *next_pollfd,
 			p++;
 		}
 	}
+#ifdef WITH_ASR
+	if (c->connect_ctx != NULL && c->connect_ctx->query != NULL &&
+	    c->connect_ctx->resolve_fd != -1 &&
+	    (c->io_want & SSH_CHAN_IO_RESOLVE) != 0) {
+		c->pfds[4] = p;
+		pfd[p].fd = c->connect_ctx->resolve_fd;
+		pfd[p].events = (c->io_want & SSH_CHAN_IO_RESOLVE_R) ?
+		    POLLIN : POLLOUT;
+		dump_channel_poll(__func__, "resolver", c, p, &pfd[p]);
+		p++;
+	}
+#endif
 	*next_pollfd = p;
 }
 
@@ -2945,10 +3252,14 @@ channel_prepare_poll(struct ssh *ssh, struct pollfd **pfdp, u_int *npfd_allocp,
 			continue;
 		sc->channels[i]->io_want = sc->channels[i]->io_ready = 0;
 	}
-	/* Allocate 4x pollfd for each channel (rfd, wfd, efd, sock) */
-	if (sc->channels_alloc >= (INT_MAX / 4) - npfd_reserved)
+	/*
+	 * Allocate CHANNEL_ENTRY_NPOLLFD pollfd per channel (rfd, wfd,
+	 * efd, sock, resolver).
+	 */
+	if (npfd_reserved > INT_MAX || sc->channels_alloc >
+	    (INT_MAX - npfd_reserved) / CHANNEL_ENTRY_NPOLLFD)
 		fatal_f("too many channels"); /* shouldn't happen */
-	npfd += sc->channels_alloc * 4;
+	npfd += sc->channels_alloc * CHANNEL_ENTRY_NPOLLFD;
 	if (npfd > *npfd_allocp) {
 		*pfdp = xrecallocarray(*pfdp, *npfd_allocp,
 		    npfd, sizeof(**pfdp));
@@ -3077,6 +3388,15 @@ channel_after_poll(struct ssh *ssh, struct pollfd *pfd, u_int npfd)
 			    "sockw", POLLOUT, SSH_CHAN_IO_SOCK_W);
 			dump_channel_poll(__func__, "sock", c, p, pfd);
 		}
+#ifdef WITH_ASR
+		if (c->connect_ctx != NULL && c->connect_ctx->query != NULL &&
+		    (p = c->pfds[4]) != -1) {
+			fd_ready(c, p, pfd, npfd, c->connect_ctx->resolve_fd,
+			    "resolver/r", POLLIN, SSH_CHAN_IO_RESOLVE_R);
+			fd_ready(c, p, pfd, npfd, c->connect_ctx->resolve_fd,
+			    "resolver/w", POLLOUT, SSH_CHAN_IO_RESOLVE_W);
+		}
+#endif
 	}
 	channel_handler(ssh, CHAN_POST, NULL);
 }
@@ -3088,7 +3408,7 @@ channel_after_poll(struct ssh *ssh, struct pollfd *pfd, u_int npfd)
 static int
 channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 {
-	size_t len, plen;
+	size_t len, plen, dlen;
 	const u_char *pkt;
 	int r;
 
@@ -3118,12 +3438,13 @@ channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 		/* Check datagram will fit; drop if not */
 		if ((r = sshbuf_get_string_direct(c->input, &pkt, &plen)) != 0)
 			fatal_fr(r, "channel %i: get datagram", c->self);
+		dlen = plen + 4; /* datagrams are enqueued as strings */
 		/*
 		 * XXX this does tail-drop on the datagram queue which is
 		 * usually suboptimal compared to head-drop. Better to have
 		 * backpressure at read time? (i.e. read + discard)
 		 */
-		if (plen > c->remote_window || plen > c->remote_maxpacket) {
+		if (dlen > c->remote_window || dlen > c->remote_maxpacket) {
 			debug("channel %d: datagram too big", c->self);
 			return 0;
 		}
@@ -3133,7 +3454,7 @@ channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 		    (r = sshpkt_put_string(ssh, pkt, plen)) != 0 ||
 		    (r = sshpkt_send(ssh)) != 0)
 			fatal_fr(r, "channel %i: send datagram", c->self);
-		c->remote_window -= plen;
+		c->remote_window -= dlen;
 		return 1;
 	}
 
@@ -3493,6 +3814,10 @@ channel_proxy_upstream(Channel *c, int type, uint32_t seq, struct ssh *ssh)
 			c->have_remote_id = 1;
 		}
 		break;
+	case SSH2_MSG_CHANNEL_OPEN_FAILURE:
+		/* peer refused the open; there will be no close to track */
+		channel_free(ssh, c);
+		break;
 	case SSH2_MSG_CHANNEL_CLOSE:
 		if (c->flags & CHAN_CLOSE_SENT)
 			channel_free(ssh, c);
@@ -3585,7 +3910,12 @@ channel_input_data(int type, uint32_t seq, struct ssh *ssh)
 		return 0;
 	}
 	if (win_len > c->local_window) {
-		c->local_window_exceeded += win_len - c->local_window;
+		u_int delta = win_len - c->local_window;
+
+		if (c->local_window_exceeded > UINT_MAX - delta)
+			c->local_window_exceeded = UINT_MAX;
+		else
+			c->local_window_exceeded += delta;
 		logit("channel %d: rcvd too much data %zu, win %u/%u "
 		    "(excess %u)", c->self, win_len, c->local_window,
 		    c->local_window_max, c->local_window_exceeded);
@@ -3595,10 +3925,8 @@ channel_input_data(int type, uint32_t seq, struct ssh *ssh)
 			ssh_packet_disconnect(ssh, "channel %d: peer ignored "
 			    "channel window", c->self);
 		}
-	} else {
+	} else
 		c->local_window -= win_len;
-		c->local_window_exceeded = 0;
-	}
 
 	if (c->datagram) {
 		if ((r = sshbuf_put_string(c->output, data, data_len)) != 0)
@@ -3700,6 +4028,8 @@ channel_input_oclose(int type, uint32_t seq, struct ssh *ssh)
 		ssh_packet_disconnect(ssh, "Invalid oclose message");
 	}
 	chan_rcvd_oclose(ssh, c);
+	if (c->connect_ctx != NULL)
+		channel_force_close(ssh, c, 0);
 	return 0;
 }
 
@@ -4094,6 +4424,7 @@ channel_setup_fwd_listener_streamlocal(struct ssh *ssh, int type,
     struct Forward *fwd, struct ForwardOptions *fwd_opts)
 {
 	struct sockaddr_un sunaddr;
+	struct stat st;
 	const char *path;
 	Channel *c;
 	int port, sock;
@@ -4160,6 +4491,11 @@ channel_setup_fwd_listener_streamlocal(struct ssh *ssh, int type,
 	c->host_port = port;
 	c->listening_port = PORT_STREAMLOCAL;
 	c->listening_addr = xstrdup(fwd->listen_path);
+	/* Remember which file is ours so it can be removed with the listener */
+	if (lstat(fwd->listen_path, &st) == 0) {
+		c->listening_dev = st.st_dev;
+		c->listening_ino = st.st_ino;
+	}
 	return 1;
 }
 
@@ -4347,8 +4683,7 @@ check_rfwd_permission(struct ssh *ssh, struct Forward *fwd)
 #ifdef SKIP_PRIVDROP
 	if (fwd->listen_path != NULL)
 		return 0;
-	if (allowed_open->listen_port != FWD_PERMIT_ANY_PORT &&
-	    allowed_open->listen_port < 1024)
+	if (fwd->listen_port != 0 && fwd->listen_port < 1024)
 		return 0;
 #endif
 
@@ -4379,29 +4714,59 @@ check_rfwd_permission(struct ssh *ssh, struct Forward *fwd)
 	return permit && permit_adm;
 }
 
+/*
+ * Forwarding requests cost the peer nothing and a refusal leaves the
+ * connection open, so the peer decides how many refusals are logged.
+ * Rate-limit them. Returns non-zero if the refusal should be logged at
+ * debug level instead of the usual INFO.
+ */
+int
+channel_fwd_refusal_ratelimited(struct ssh *ssh)
+{
+	struct ssh_channels *sc = ssh->chanctxt;
+	int ratelimited;
+	u_int ndropped = 0;
+
+	if (!sc->log_ratelimit_init_done) {
+		sc->log_ratelimit_init_done = 1;
+		log_ratelimit_init(&sc->log_ratelimit, 8, 60, 30, 2*60);
+	}
+	ratelimited = log_ratelimit(&sc->log_ratelimit, time(NULL),
+	    NULL, &ndropped);
+	if (ndropped != 0) {
+		logit("forwarding refusal logging rate-limited: additional %u "
+		    "requests refused", ndropped);
+	}
+	return ratelimited;
+}
+
 /* protocol v2 remote port fwd, used by sshd */
 int
 channel_setup_remote_fwd_listener(struct ssh *ssh, struct Forward *fwd,
     int *allocated_listen_port, struct ForwardOptions *fwd_opts)
 {
+	LogLevel level;
+
 	if (!check_rfwd_permission(ssh, fwd)) {
 		ssh_packet_send_debug(ssh, "port forwarding refused");
+		level = channel_fwd_refusal_ratelimited(ssh) ?
+		    SYSLOG_LEVEL_DEBUG1 : SYSLOG_LEVEL_INFO;
 		if (fwd->listen_path != NULL)
 			/* XXX always allowed, see remote_open_match() */
-			logit("Received request from %.100s port %d to "
-			    "remote forward to path \"%.100s\", "
+			do_log2(level, "Received request from %.100s port %d "
+			    "to remote forward to path \"%.100s\", "
 			    "but the request was denied.",
 			    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh),
 			    fwd->listen_path);
 		else if(fwd->listen_host != NULL)
-			logit("Received request from %.100s port %d to "
-			    "remote forward to host %.100s port %d, "
+			do_log2(level, "Received request from %.100s port %d "
+			    "to remote forward to host %.100s port %d, "
 			    "but the request was denied.",
 			    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh),
 			    fwd->listen_host, fwd->listen_port );
 		else
-			logit("Received request from %.100s port %d to remote "
-			    "forward, but the request was denied.",
+			do_log2(level, "Received request from %.100s port %d "
+			    "to remote forward, but the request was denied.",
 			    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh));
 		return 0;
 	}
@@ -4762,8 +5127,8 @@ connect_next(struct ssh *ssh, struct channel_connect *cctx)
 		}
 		debug_f("start for host %.100s ([%.100s]:%s)",
 		    cctx->host, ntop, strport);
-		if ((sock = socket(cctx->ai->ai_family, cctx->ai->ai_socktype,
-		    cctx->ai->ai_protocol)) == -1) {
+		if ((sock = channel_fwd_fd(socket(cctx->ai->ai_family,
+		    cctx->ai->ai_socktype, cctx->ai->ai_protocol))) == -1) {
 			if (cctx->ai->ai_next == NULL)
 				error("socket: %.100s", strerror(errno));
 			else
@@ -4794,18 +5159,22 @@ connect_next(struct ssh *ssh, struct channel_connect *cctx)
 }
 
 /*
- * Return connecting socket to remote host:port or local socket path,
- * passing back the failure reason if appropriate.
+ * Start connecting to a remote host:port or local socket path.
+ * Return 0 on success (possibly still resolving, with *sockp == -1),
+ * or -1 on failure, passing back the failure reason if appropriate.
  */
 static int
 connect_to_helper(struct ssh *ssh, const char *name, int port, int socktype,
-    char *ctype, char *rname, struct channel_connect *cctx,
-    int *reason, const char **errmsg)
+    struct channel_connect *cctx, int *sockp, int *reason, const char **errmsg)
 {
 	struct addrinfo hints;
 	int gaierr;
-	int sock = -1;
+	const char *errstr = NULL;
 	char strport[NI_MAXSERV];
+
+	*sockp = -1;
+	cctx->host = xstrdup(name);
+	cctx->port = port;
 
 	if (port == PORT_STREAMLOCAL) {
 		struct sockaddr_un *sunaddr;
@@ -4836,29 +5205,41 @@ connect_to_helper(struct ssh *ssh, const char *name, int port, int socktype,
 		hints.ai_family = ssh->chanctxt->IPv4or6;
 		hints.ai_socktype = socktype;
 		snprintf(strport, sizeof strport, "%d", port);
+#ifdef WITH_ASR
+		cctx->resolve_fd = -1;
+		if ((cctx->query = getaddrinfo_async(name, strport,
+		    &hints, NULL)) == NULL) {
+			errstr = ssh_gai_strerror(EAI_SYSTEM);
+			gaierr = -1;
+		} else
+			gaierr = connect_resolve(cctx, &errstr);
+		if (gaierr == 0)
+			return 0;
+		if (gaierr == -1) {
+#else
 		if ((gaierr = getaddrinfo(name, strport, &hints, &cctx->aitop))
 		    != 0) {
+			errstr = ssh_gai_strerror(gaierr);
+#endif
 			if (errmsg != NULL)
-				*errmsg = ssh_gai_strerror(gaierr);
+				*errmsg = errstr;
 			if (reason != NULL)
 				*reason = SSH2_OPEN_CONNECT_FAILED;
 			error("connect_to %.100s: unknown host (%s)", name,
-			    ssh_gai_strerror(gaierr));
+			    errstr);
 			return -1;
 		}
 	}
 
-	cctx->host = xstrdup(name);
-	cctx->port = port;
 	cctx->ai = cctx->aitop;
 
-	if ((sock = connect_next(ssh, cctx)) == -1) {
+	if ((*sockp = connect_next(ssh, cctx)) == -1) {
 		error("connect to %.100s port %d failed: %s",
 		    name, port, strerror(errno));
 		return -1;
 	}
 
-	return sock;
+	return 0;
 }
 
 /* Return CONNECTING channel to remote host:port or local socket path */
@@ -4871,9 +5252,8 @@ connect_to(struct ssh *ssh, const char *host, int port,
 	int sock;
 
 	memset(&cctx, 0, sizeof(cctx));
-	sock = connect_to_helper(ssh, host, port, SOCK_STREAM, ctype, rname,
-	    &cctx, NULL, NULL);
-	if (sock == -1) {
+	if (connect_to_helper(ssh, host, port, SOCK_STREAM, &cctx, &sock,
+	    NULL, NULL) == -1) {
 		free_connect_ctx(&cctx);
 		return NULL;
 	}
@@ -4977,7 +5357,9 @@ channel_connect_to_port(struct ssh *ssh, const char *host, u_short port,
 	}
 
 	if (!permit || !permit_adm) {
-		logit("Received request from %.100s port %d to connect to "
+		do_log2(channel_fwd_refusal_ratelimited(ssh) ?
+		    SYSLOG_LEVEL_DEBUG1 : SYSLOG_LEVEL_INFO,
+		    "Received request from %.100s port %d to connect to "
 		    "host %.100s port %d, but the request was denied.",
 		    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh), host, port);
 		if (reason != NULL)
@@ -4986,9 +5368,8 @@ channel_connect_to_port(struct ssh *ssh, const char *host, u_short port,
 	}
 
 	memset(&cctx, 0, sizeof(cctx));
-	sock = connect_to_helper(ssh, host, port, SOCK_STREAM, ctype, rname,
-	    &cctx, reason, errmsg);
-	if (sock == -1) {
+	if (connect_to_helper(ssh, host, port, SOCK_STREAM, &cctx, &sock,
+	    reason, errmsg) == -1) {
 		free_connect_ctx(&cctx);
 		return NULL;
 	}
@@ -5036,7 +5417,9 @@ channel_connect_to_path(struct ssh *ssh, const char *path,
 	}
 
 	if (!permit || !permit_adm) {
-		logit("Received request to connect to path %.100s, "
+		do_log2(channel_fwd_refusal_ratelimited(ssh) ?
+		    SYSLOG_LEVEL_DEBUG1 : SYSLOG_LEVEL_INFO,
+		    "Received request to connect to path %.100s, "
 		    "but the request was denied.", path);
 		return NULL;
 	}
@@ -5092,7 +5475,7 @@ rdynamic_connect_prepare(struct ssh *ssh, char *ctype, char *rname)
 	return c;
 }
 
-/* Return CONNECTING socket to remote host:port or local socket path */
+/* Start a reverse dynamic connection; return 0 on success, -1 on failure. */
 static int
 rdynamic_connect_finish(struct ssh *ssh, Channel *c)
 {
@@ -5119,18 +5502,17 @@ rdynamic_connect_finish(struct ssh *ssh, Channel *c)
 	}
 
 	memset(&cctx, 0, sizeof(cctx));
-	sock = connect_to_helper(ssh, c->path, c->host_port, SOCK_STREAM, NULL,
-	    NULL, &cctx, NULL, NULL);
-	if (sock == -1)
+	if (connect_to_helper(ssh, c->path, c->host_port, SOCK_STREAM,
+	    &cctx, &sock, NULL, NULL) == -1) {
 		free_connect_ctx(&cctx);
-	else {
-		/* similar to SSH_CHANNEL_CONNECTING but we've already sent the open */
-		c->type = SSH_CHANNEL_RDYNAMIC_FINISH;
-		c->connect_ctx = xmalloc(sizeof(cctx));
-		memcpy(c->connect_ctx, &cctx, sizeof(cctx));
-		channel_register_fds(ssh, c, sock, sock, -1, 0, 1, 0);
+		return -1;
 	}
-	return sock;
+	/* Like SSH_CHANNEL_CONNECTING, but the open was already confirmed. */
+	c->type = SSH_CHANNEL_RDYNAMIC_FINISH;
+	c->connect_ctx = xmalloc(sizeof(cctx));
+	memcpy(c->connect_ctx, &cctx, sizeof(cctx));
+	channel_register_fds(ssh, c, sock, sock, -1, 0, 1, 0);
+	return 0;
 }
 
 /* -- X11 forwarding */
@@ -5249,8 +5631,7 @@ connect_local_xsocket_path(const char *pathname)
 	int sock;
 	struct sockaddr_un addr;
 
-	sock = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (sock == -1) {
+	if ((sock = channel_fwd_fd(socket(AF_UNIX, SOCK_STREAM, 0))) == -1) {
 		error("socket: %.100s", strerror(errno));
 		return -1;
 	}
@@ -5393,7 +5774,8 @@ x11_connect_display(struct ssh *ssh)
 	}
 	for (ai = aitop; ai; ai = ai->ai_next) {
 		/* Create a socket. */
-		sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		sock = channel_fwd_fd(socket(ai->ai_family, ai->ai_socktype,
+		    ai->ai_protocol));
 		if (sock == -1) {
 			debug2("socket: %.100s", strerror(errno));
 			continue;

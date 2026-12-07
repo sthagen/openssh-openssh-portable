@@ -1,4 +1,4 @@
-/* $OpenBSD: ssh-keyscan.c,v 1.171 2026/09/02 00:37:59 djm Exp $ */
+/* $OpenBSD: ssh-keyscan.c,v 1.180 2026/12/06 01:24:14 djm Exp $ */
 /*
  * Copyright 1995, 1996 by David Mazieres <dm@lcs.mit.edu>.
  *
@@ -52,6 +52,7 @@
 #include "ssh_api.h"
 #include "dns.h"
 #include "addr.h"
+#include "utf8.h"
 
 /* Flag indicating whether IPv4 or IPv6.  This can be set on the command line.
    Default value is AF_UNSPEC means both IPv4 and IPv6. */
@@ -65,12 +66,14 @@ int ssh_port = SSH_DEFAULT_PORT;
 #define KT_ECDSA_SK	(1<<4)
 #define KT_ED25519_SK	(1<<5)
 #define KT_MLDSA44_ED25519 (1<<6)
+#define KT_MLDSA87_P384 (1<<7)
+#define KT_ECDSA_P384_SK (1<<8)
 
 #define KT_MIN		KT_RSA
-#define KT_MAX		KT_MLDSA44_ED25519
+#define KT_MAX		KT_ECDSA_P384_SK
 
 int get_cert = 0;
-int get_keytypes = KT_RSA|KT_ECDSA|KT_ED25519|KT_ECDSA_SK|KT_ED25519_SK|KT_MLDSA44_ED25519;
+int get_keytypes = KT_RSA|KT_ECDSA|KT_ED25519|KT_ECDSA_SK|KT_ED25519_SK|KT_MLDSA44_ED25519|KT_MLDSA87_P384|KT_ECDSA_P384_SK;
 
 int hash_hosts = 0;		/* Hash hostname on output */
 
@@ -102,6 +105,7 @@ typedef struct Connection {
 	u_char c_status;	/* State of connection on this file desc. */
 #define CS_UNUSED 0		/* File descriptor unused */
 #define CS_CON 1		/* Waiting to connect/read greeting */
+#define CS_KEX 2		/* Key exchange in progress */
 	int c_fd;		/* Quick lookup: c->c_fd == c - fdcon */
 	int c_keytype;		/* Only one of KT_* */
 	sig_atomic_t c_done;	/* SSH2 done */
@@ -266,10 +270,20 @@ keygrab_ssh2(con *c)
 		    "ssh-mldsa44-ed25519-cert" :
 		    "ssh-mldsa44-ed25519";
 		break;
+	case KT_MLDSA87_P384:
+		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
+		    "ssh-mldsa87-p384-cert" :
+		    "ssh-mldsa87-p384";
+		break;
 	case KT_ECDSA_SK:
 		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
 		    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" :
 		    "sk-ecdsa-sha2-nistp256@openssh.com";
+		break;
+	case KT_ECDSA_P384_SK:
+		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
+		    "sk-ecdsa-sha2-nistp384-cert-v01@openssh.com" :
+		    "sk-ecdsa-sha2-nistp384@openssh.com";
 		break;
 	case KT_ED25519_SK:
 		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
@@ -300,11 +314,8 @@ keygrab_ssh2(con *c)
 	c->c_ssh->kex->kex[KEX_KEM_MLKEM768X25519_SHA256] = kex_gen_client;
 	c->c_ssh->kex->kex[KEX_KEM_MLKEM768ECDH_SHA256] = kex_gen_client;
 	ssh_set_verify_host_key_callback(c->c_ssh, key_print_wrapper);
-	/*
-	 * do the key-exchange until an error occurs or until
-	 * the key_print_wrapper() callback sets c_done.
-	 */
-	ssh_dispatch_run(c->c_ssh, DISPATCH_BLOCK, &c->c_done);
+	/* The key exchange itself is driven from the event loop by conkex() */
+	c->c_status = CS_KEX;
 }
 
 static void
@@ -352,10 +363,29 @@ keyprint(con *c, struct sshkey *key)
 	free(ohosts);
 }
 
+/*
+ * Pending connections cannot be serviced while we are blocked outside
+ * the event loop (e.g. in getaddrinfo() or reading the host list), so
+ * don't count that time against their timeouts.  Every deadline moves
+ * by the same amount, which keeps the timeout queue in order.
+ */
+static void
+conextend(const struct timespec *start)
+{
+	struct timespec blocked;
+	con *c;
+
+	monotime_ts(&blocked);
+	timespecsub(&blocked, start, &blocked);
+	TAILQ_FOREACH(c, &tq, c_link)
+		timespecadd(&c->c_ts, &blocked, &c->c_ts);
+}
+
 static int
 tcpconnect(char *host)
 {
 	struct addrinfo hints, *ai, *aitop;
+	struct timespec start;
 	char strport[NI_MAXSERV];
 	int gaierr, s = -1;
 
@@ -363,7 +393,10 @@ tcpconnect(char *host)
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = IPv4or6;
 	hints.ai_socktype = SOCK_STREAM;
-	if ((gaierr = getaddrinfo(host, strport, &hints, &aitop)) != 0) {
+	monotime_ts(&start);
+	gaierr = getaddrinfo(host, strport, &hints, &aitop);
+	conextend(&start);
+	if (gaierr != 0) {
 		error("getaddrinfo %s: %s", host, ssh_gai_strerror(gaierr));
 		return -1;
 	}
@@ -459,6 +492,37 @@ conrecycle(int s)
 	return (ret);
 }
 
+/*
+ * Advance the key exchange as far as possible without blocking, so that
+ * the event loop retains control of connection timeouts.  This continues
+ * until an error occurs or until the key_print_wrapper() callback aborts
+ * the key exchange.
+ */
+static void
+conkex(int s)
+{
+	con *c = &fdcon[s];
+	int r;
+
+	if ((r = ssh_packet_process_read(c->c_ssh, s)) != 0 &&
+	    (r != SSH_ERR_SYSTEM_ERROR || (errno != EAGAIN &&
+	    errno != EWOULDBLOCK && errno != EINTR))) {
+		debug_f("%s: read: %s", c->c_name, ssh_err(r));
+		confree(s);
+		return;
+	}
+	if ((r = ssh_dispatch_run(c->c_ssh, DISPATCH_NONBLOCK,
+	    &c->c_done)) != 0 ||
+	    (r = ssh_packet_write_poll(c->c_ssh)) != 0) {
+		debug_f("%s: %s", c->c_name, ssh_err(r));
+		confree(s);
+		return;
+	}
+	read_wait[s].events = POLLIN;
+	if (ssh_packet_have_data_to_write(c->c_ssh))
+		read_wait[s].events |= POLLOUT;
+}
+
 static void
 congreet(int s)
 {
@@ -549,12 +613,13 @@ congreet(int s)
 		confree(s);
 		return;
 	}
-	if (!quiet) {
-		fprintf(stdout, "%c %s:%d %s\n", print_sshfp ? ';' : '#',
+	/* The comment names the host, which -H promises not to reveal */
+	if (!quiet && !hash_hosts) {
+		fmprintf(stdout, "%c %s:%d %s\n", print_sshfp ? ';' : '#',
 		    c->c_name, ssh_port, chop(buf));
 	}
 	keygrab_ssh2(c);
-	confree(s);
+	conkex(s);
 }
 
 static void
@@ -562,10 +627,16 @@ conread(int s)
 {
 	con *c = &fdcon[s];
 
-	if (c->c_status != CS_CON)
+	switch (c->c_status) {
+	case CS_CON:
+		congreet(s);
+		break;
+	case CS_KEX:
+		conkex(s);
+		break;
+	default:
 		fatal("conread: invalid status %d", c->c_status);
-
-	congreet(s);
+	}
 }
 
 static void
@@ -592,7 +663,7 @@ conloop(void)
 	for (i = 0; i < maxfd; i++) {
 		if (read_wait[i].revents & (POLLHUP|POLLERR|POLLNVAL))
 			confree(i);
-		else if (read_wait[i].revents & (POLLIN))
+		else if (read_wait[i].revents & (POLLIN|POLLOUT))
 			conread(i);
 	}
 
@@ -609,15 +680,22 @@ static void
 do_one_host(char *host)
 {
 	char *name = strnnsep(&host, " \t\n");
+	char *oname;
 	int j;
 
 	if (name == NULL)
 		return;
+	/*
+	 * The optional output name list is the next field. Don't let the
+	 * whitespace that separates it from the address list leak into it.
+	 */
+	if ((oname = strnnsep(&host, " \t\n")) == NULL)
+		oname = name;
 	for (j = KT_MIN; j <= KT_MAX; j *= 2) {
 		if (get_keytypes & j) {
 			while (ncon >= MAXCON)
 				conloop();
-			conalloc(name, *host ? host : name, j);
+			conalloc(name, oname, j);
 		}
 	}
 }
@@ -631,8 +709,9 @@ do_host(char *host)
 
 	if (host == NULL)
 		return;
-	if (addr_pton_cidr(host, &addr, &masklen) != 0) {
-		/* Assume argument is a hostname */
+	if (strchr(host, ' ') != NULL || strchr(host, '\t') != NULL ||
+	    addr_pton_cidr(host, &addr, &masklen) != 0) {
+		/* Assume argument is a hostname, or "hostname namelist". */
 		do_one_host(host);
 	} else {
 		/* Argument is a CIDR range */
@@ -674,6 +753,8 @@ main(int argc, char **argv)
 	int opt, fopt_count = 0, j;
 	char *tname, *cp, *line = NULL;
 	size_t linesize = 0;
+	ssize_t linelen;
+	struct timespec start;
 	FILE *fp;
 
 	extern int optind;
@@ -759,11 +840,17 @@ main(int argc, char **argv)
 				case KEY_ED25519_SK:
 					get_keytypes |= KT_ED25519_SK;
 					break;
-				case KEY_ECDSA_SK:
+				case KEY_ECDSA_P256_SK:
 					get_keytypes |= KT_ECDSA_SK;
+					break;
+				case KEY_ECDSA_P384_SK:
+					get_keytypes |= KT_ECDSA_P384_SK;
 					break;
 				case KEY_MLDSA44_ED25519:
 					get_keytypes |= KT_MLDSA44_ED25519;
+					break;
+				case KEY_MLDSA87_P384:
+					get_keytypes |= KT_MLDSA87_P384;
 					break;
 				case KEY_UNSPEC:
 				default:
@@ -809,7 +896,12 @@ main(int argc, char **argv)
 			fatal("%s: %s: %s", __progname,
 			    fp == stdin ? "<stdin>" : argv[j], strerror(errno));
 
-		while (getline(&line, &linesize, fp) != -1) {
+		for (;;) {
+			monotime_ts(&start);
+			linelen = getline(&line, &linesize, fp);
+			conextend(&start);
+			if (linelen == -1)
+				break;
 			/* Chomp off trailing whitespace and comments */
 			if ((cp = strchr(line, '#')) == NULL)
 				cp = line + strlen(line) - 1;

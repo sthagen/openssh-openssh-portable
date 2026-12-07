@@ -1,4 +1,4 @@
-.\"	$OpenBSD: ssh-keyscan.1,v 1.54 2026/06/26 06:17:13 djm Exp $
+.\"	$OpenBSD: ssh-keyscan.1,v 1.56 2026/12/05 23:46:51 djm Exp $
 .\"
 .\" Copyright 1995, 1996 by David Mazieres <dm@lcs.mit.edu>.
 .\"
@@ -6,7 +6,7 @@
 .\" permitted provided that due credit is given to the author and the
 .\" OpenBSD project by leaving this copyright notice intact.
 .\"
-.Dd $Mdocdate: June 26 2026 $
+.Dd $Mdocdate: December 5 2026 $
 .Dt SSH-KEYSCAN 1
 .Os
 .Sh NAME
@@ -107,6 +107,10 @@ and
 .Xr sshd 8 ,
 but they do not reveal identifying information should the file's contents
 be disclosed.
+This option also suppresses the comments containing the server host name
+and banner, as if
+.Fl q
+had been specified.
 .It Fl O Ar option
 Specify a key/value option.
 At present, only a single option is supported:
@@ -142,6 +146,7 @@ The possible values are
 .Dq ecdsa ,
 .Dq ed25519 ,
 .Dq ecdsa-sk ,
+.Dq ecdsa384-sk ,
 .Dq ed25519-sk ,
 or
 .Dq rsa .

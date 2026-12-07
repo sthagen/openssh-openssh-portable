@@ -1,4 +1,4 @@
-/* $OpenBSD: monitor.c,v 1.259 2026/09/16 00:37:07 djm Exp $ */
+/* $OpenBSD: monitor.c,v 1.271 2026/12/01 10:28:04 djm Exp $ */
 /*
  * Copyright 2002 Niels Provos <provos@citi.umich.edu>
  * Copyright 2002 Markus Friedl <markus@openbsd.org>
@@ -122,8 +122,6 @@ int mm_answer_term(struct ssh *, int, struct sshbuf *);
 int mm_answer_state(struct ssh *, int, struct sshbuf *);
 
 #ifdef USE_PAM
-int mm_answer_pam_start(struct ssh *, int, struct sshbuf *);
-int mm_answer_pam_account(struct ssh *, int, struct sshbuf *);
 int mm_answer_pam_init_ctx(struct ssh *, int, struct sshbuf *);
 int mm_answer_pam_query(struct ssh *, int, struct sshbuf *);
 int mm_answer_pam_respond(struct ssh *, int, struct sshbuf *);
@@ -191,8 +189,6 @@ struct mon_table mon_dispatch_proto20[] = {
     {MONITOR_REQ_AUTH2_READ_BANNER, MON_ONCE, mm_answer_auth2_read_banner},
     {MONITOR_REQ_AUTHPASSWORD, MON_AUTH, mm_answer_authpassword},
 #ifdef USE_PAM
-    {MONITOR_REQ_PAM_START, MON_ONCE, mm_answer_pam_start},
-    {MONITOR_REQ_PAM_ACCOUNT, 0, mm_answer_pam_account},
     {MONITOR_REQ_PAM_INIT_CTX, MON_ONCE, mm_answer_pam_init_ctx},
     {MONITOR_REQ_PAM_QUERY, 0, mm_answer_pam_query},
     {MONITOR_REQ_PAM_RESPOND, MON_ONCE, mm_answer_pam_respond},
@@ -262,11 +258,38 @@ monitor_permit_authentications(int permit)
 	}
 }
 
+#ifdef USE_PAM
+static int
+monitor_pam_account(struct ssh *ssh, struct monitor *pmonitor)
+{
+	struct sshbuf *m;
+	u_int ret;
+	int r;
+
+	if (!options.use_pam)
+		fatal_f("PAM not enabled");
+	if ((m = sshbuf_new()) == NULL)
+		fatal_f("sshbuf_new failed");
+	mm_request_receive_expect(pmonitor->m_sendfd,
+	    MONITOR_REQ_PAM_ACCOUNT, m);
+	if ((ret = do_pam_account()) > INT_MAX)
+		fatal_f("do_pam_account bad return %u", ret);
+	if ((r = sshbuf_put_u32(m, ret)) != 0 ||
+	    (r = sshbuf_put_stringb(m, loginmsg)) != 0)
+		fatal_fr(r, "buffer error");
+	sshbuf_reset(loginmsg);
+
+	mm_request_send(pmonitor->m_sendfd, MONITOR_ANS_PAM_ACCOUNT, m);
+	sshbuf_free(m);
+	return (int)ret;
+}
+#endif
+
 void
 monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
 {
 	struct mon_table *ent;
-	int status, authenticated = 0, partial = 0;
+	int status, pam_account_failed = 0, authenticated = 0, partial = 0;
 
 	debug3("preauth child monitor started");
 
@@ -315,6 +338,10 @@ monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
 		}
 
 		if (authenticated) {
+			if (pam_account_failed) {
+				fatal_f("authentication success after "
+				    "PAM account failure");
+			}
 			if (!(ent->flags & MON_AUTHDECIDE))
 				fatal_f("unexpected authentication from %d",
 				    ent->type);
@@ -322,18 +349,23 @@ monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
 			    !auth_root_allowed(ssh, auth_method))
 				authenticated = 0;
 #ifdef USE_PAM
-			/* PAM needs to perform account checks after auth */
-			if (options.use_pam && authenticated) {
-				struct sshbuf *m;
-
-				if ((m = sshbuf_new()) == NULL)
-					fatal("%s: sshbuf_new failed",
-					    __func__);
-				mm_request_receive_expect(pmonitor->m_sendfd,
-				    MONITOR_REQ_PAM_ACCOUNT, m);
-				authenticated = mm_answer_pam_account(
-				    ssh, pmonitor->m_sendfd, m);
-				sshbuf_free(m);
+			/*
+			 * If PAM is enabled and authentication was successful,
+			 * then the unpriv process is next expected to make a
+			 * MONITOR_REQ_PAM_ACCOUNT request. This can cancel
+			 * the successful authentication and return a reason
+			 * to the client.
+			 */
+			if (options.use_pam && authenticated &&
+			    !monitor_pam_account(ssh, pmonitor)) {
+				pam_account_failed = 1;
+				authenticated = 0;
+				/*
+				 * If the account check failed then the unpriv
+				 * process is expected to fatal() immediately
+				 * It will be prevented from circumventing
+				 * this by the pam_account_failed check above.
+				 */
 			}
 #endif
 		}
@@ -362,6 +394,10 @@ monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
 	debug_f("user %s authenticated by privileged process", authctxt->user);
 	auth_attempted = 0;
 	ssh->authctxt = NULL;
+#ifdef GSSAPI
+	/* Clear GSSAPI state from process memory; it's no longer needed */
+	ssh_gssapi_delete_ctx(&gsscontext);
+#endif
 	ssh_packet_set_log_preamble(ssh, "user %s", authctxt->user);
 
 	mm_get_keystate(ssh, pmonitor);
@@ -374,8 +410,11 @@ monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
 	while (waitpid(pmonitor->m_pid, &status, 0) == -1) {
 		if (errno == EINTR)
 			continue;
+		pmonitor->m_child_reaped = 1;
+		pmonitor->m_pid = -1;
 		fatal_f("waitpid: %s", strerror(errno));
 	}
+	pmonitor->m_child_reaped = 1;
 	if (WIFEXITED(status)) {
 		if (WEXITSTATUS(status) != 0)
 			fatal_f("preauth child %ld exited with status %d",
@@ -429,7 +468,7 @@ monitor_child_postauth(struct ssh *ssh, struct monitor *pmonitor)
 	monitor_permit(mon_dispatch, MONITOR_REQ_SIGN, 1);
 	monitor_permit(mon_dispatch, MONITOR_REQ_TERM, 1);
 
-	if (auth_opts->permit_pty_flag) {
+	if (auth_opts->permit_pty_flag && options.permit_tty) {
 		monitor_permit(mon_dispatch, MONITOR_REQ_PTY, 1);
 		monitor_permit(mon_dispatch, MONITOR_REQ_PTYCLEANUP, 1);
 	}
@@ -861,6 +900,7 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 		fatal_fr(r, "parse");
 
 	pwent = getpwnamallow(ssh, authctxt->user);
+	auth_attempted = 1;
 
 	setproctitle("%s [priv]", pwent ? authctxt->user : "unknown");
 
@@ -873,6 +913,11 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 		authctxt->pw = fakepw();
 		goto out;
 	}
+
+#ifdef USE_PAM
+	if (options.use_pam)
+		start_pam(ssh);
+#endif
 
 	allowed = 1;
 	authctxt->pw = pwent;
@@ -936,7 +981,7 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 
 #ifdef USE_PAM
 	if (options.use_pam)
-		monitor_permit(mon_dispatch, MONITOR_REQ_PAM_START, 1);
+		monitor_permit(mon_dispatch, MONITOR_REQ_PAM_INIT_CTX, 1);
 #endif
 
 	return (0);
@@ -974,6 +1019,18 @@ mm_answer_authserv(struct ssh *ssh, int sock, struct sshbuf *m)
 		authctxt->style = NULL;
 	}
 
+	/*
+	 * The unprivileged child treats a request for any service other
+	 * than ssh-connection as coming from an invalid user (see
+	 * input_userauth_request()). Make the same decision here, so that
+	 * no authentication method can succeed for it.
+	 */
+	if (strcmp(authctxt->service, "ssh-connection") != 0) {
+		invalid_user = 1;
+		authctxt->valid = 0;
+		authctxt->pw = fakepw();
+	}
+
 	return (0);
 }
 
@@ -987,23 +1044,38 @@ static int
 key_base_type_match(const char *method, const struct sshkey *key,
     const char *list)
 {
-	char *s, *l, *ol = xstrdup(list);
-	int found = 0;
-
-	l = ol;
-	for ((s = strsep(&l, ",")); s && *s != '\0'; (s = strsep(&l, ","))) {
-		if (sshkey_type_from_name(s) == key->type) {
-			found = 1;
-			break;
-		}
-	}
-	if (!found) {
+	if (!sshkey_match_keyname_to_sigalgs(sshkey_ssh_name(key), list)) {
 		error("%s key type %s is not in permitted list %s", method,
 		    sshkey_ssh_name(key), list);
+		return 0;
 	}
+	return 1;
+}
 
-	free(ol);
-	return found;
+/*
+ * Check that the key satisfies the CASignatureAlgorithms and
+ * RequiredRSASize policies. These are also checked in the unprivileged
+ * authentication code, but are re-checked here so that they hold
+ * regardless of what the unprivileged process sends us.
+ * Returns 1 on success, 0 otherwise.
+ */
+static int
+key_policy_match(const char *method, const struct sshkey *key)
+{
+	int r;
+
+	if ((r = sshkey_check_cert_sigtype(key,
+	    options.ca_sign_algorithms)) != 0) {
+		error_r(r, "%s certificate signature algorithm not in "
+		    "CASignatureAlgorithms", method);
+		return 0;
+	}
+	if ((r = sshkey_check_rsa_length(key,
+	    options.required_rsa_size)) != 0) {
+		error_r(r, "%s refusing %s key", method, sshkey_type(key));
+		return 0;
+	}
+	return 1;
 }
 
 int
@@ -1113,42 +1185,6 @@ mm_answer_bsdauthrespond(struct ssh *ssh, int sock, struct sshbuf *m)
 #endif
 
 #ifdef USE_PAM
-int
-mm_answer_pam_start(struct ssh *ssh, int sock, struct sshbuf *m)
-{
-	if (!options.use_pam)
-		fatal_f("UsePAM not set, but ended up in %s anyway", __func__);
-
-	start_pam(ssh);
-
-	monitor_permit(mon_dispatch, MONITOR_REQ_PAM_ACCOUNT, 1);
-	if (options.kbd_interactive_authentication)
-		monitor_permit(mon_dispatch, MONITOR_REQ_PAM_INIT_CTX, 1);
-
-	return (0);
-}
-
-int
-mm_answer_pam_account(struct ssh *ssh, int sock, struct sshbuf *m)
-{
-	u_int ret;
-	int r;
-
-	if (!options.use_pam)
-		fatal_f("PAM not enabled");
-
-	ret = do_pam_account();
-
-	if ((r = sshbuf_put_u32(m, ret)) != 0 ||
-	    (r = sshbuf_put_stringb(m, loginmsg)) != 0)
-		fatal_fr(r, "buffer error");
-	sshbuf_reset(loginmsg);
-
-	mm_request_send(sock, MONITOR_ANS_PAM_ACCOUNT, m);
-
-	return (ret);
-}
-
 static void *sshpam_ctxt, *sshpam_authok;
 extern KbdintDevice sshpam_device;
 
@@ -1309,6 +1345,8 @@ mm_answer_keyallowed(struct ssh *ssh, int sock, struct sshbuf *m)
 			if (!key_base_type_match(auth_method, key,
 			    options.pubkey_accepted_algos))
 				break;
+			if (!key_policy_match(auth_method, key))
+				break;
 			allowed = user_key_allowed(ssh, authctxt->pw, key,
 			    pubkey_auth_attempt, &opts);
 			break;
@@ -1320,6 +1358,8 @@ mm_answer_keyallowed(struct ssh *ssh, int sock, struct sshbuf *m)
 				break;
 			if (!key_base_type_match(auth_method, key,
 			    options.hostbased_accepted_algos))
+				break;
+			if (!key_policy_match(auth_method, key))
 				break;
 			allowed = hostbased_key_allowed(ssh, authctxt->pw,
 			    cuser, chost, key);
@@ -1386,23 +1426,12 @@ monitor_valid_userblob(struct ssh *ssh, const u_char *data, u_int datalen)
 	if ((b = sshbuf_from(data, datalen)) == NULL)
 		fatal_f("sshbuf_from");
 
-	if (ssh->compat & SSH_OLD_SESSIONID) {
-		p = sshbuf_ptr(b);
-		len = sshbuf_len(b);
-		if ((session_id2 == NULL) ||
-		    (len < session_id2_len) ||
-		    (timingsafe_bcmp(p, session_id2, session_id2_len) != 0))
-			fail++;
-		if ((r = sshbuf_consume(b, session_id2_len)) != 0)
-			fatal_fr(r, "consume");
-	} else {
-		if ((r = sshbuf_get_string_direct(b, &p, &len)) != 0)
-			fatal_fr(r, "parse sessionid");
-		if ((session_id2 == NULL) ||
-		    (len != session_id2_len) ||
-		    (timingsafe_bcmp(p, session_id2, session_id2_len) != 0))
-			fail++;
-	}
+	if ((r = sshbuf_get_string_direct(b, &p, &len)) != 0)
+		fatal_fr(r, "parse sessionid");
+	if ((session_id2 == NULL) ||
+	    (len != session_id2_len) ||
+	    (timingsafe_bcmp(p, session_id2, session_id2_len) != 0))
+		fail++;
 	if ((r = sshbuf_get_u8(b, &type)) != 0)
 		fatal_fr(r, "parse type");
 	if (type != SSH2_MSG_USERAUTH_REQUEST)
@@ -1562,6 +1591,9 @@ mm_answer_keyverify(struct ssh *ssh, int sock, struct sshbuf *m)
 		valid_data = monitor_valid_hostbasedblob(data, datalen,
 		    hostbased_cuser, hostbased_chost);
 		auth_method = "hostbased";
+		auth2_record_info(authctxt,
+		    "client user \"%.100s\", client host \"%.100s\"",
+		    hostbased_cuser, hostbased_chost);
 		break;
 	default:
 		valid_data = 0;
@@ -1584,6 +1616,8 @@ mm_answer_keyverify(struct ssh *ssh, int sock, struct sshbuf *m)
 	    (ret != 0) ? ": " : "", (ret != 0) ? ssh_err(ret) : "");
 
 	if (ret == 0 && key_blobtype == MM_USERKEY && sig_details != NULL) {
+		auth2_record_info(authctxt, "signature count = %u",
+		    sig_details->sk_counter);
 		req_presence = (options.pubkey_auth_options &
 		    PUBKEYAUTH_TOUCH_REQUIRED) ||
 		    !key_opts->no_require_user_presence;
@@ -1611,10 +1645,13 @@ mm_answer_keyverify(struct ssh *ssh, int sock, struct sshbuf *m)
 			ret = SSH_ERR_SIGNATURE_INVALID;
 		}
 	}
+	if (ret == 0 && key_blobtype == MM_USERKEY &&
+	    auth_activate_options(ssh, key_opts) != 0) {
+		debug_f("key options inconsistent with existing");
+		ret = SSH_ERR_INVALID_ARGUMENT;
+	}
 	auth2_record_key(authctxt, ret == 0, key);
 
-	if (key_blobtype == MM_USERKEY && ret == 0)
-		auth_activate_options(ssh, key_opts);
 	monitor_reset_key_state();
 
 	sshbuf_reset(m);
@@ -1779,6 +1816,10 @@ mm_answer_term(struct ssh *ssh, int sock, struct sshbuf *req)
 		sshpam_cleanup();
 #endif
 
+	/* Don't forward signals to the child's PID once it has been reaped */
+	ssh_signal(SIGHUP, SIG_IGN);
+	ssh_signal(SIGTERM, SIG_IGN);
+	ssh_signal(SIGINT, SIG_IGN);
 	while (waitpid(pmonitor->m_pid, &status, 0) == -1)
 		if (errno != EINTR)
 			exit(1);
@@ -2074,7 +2115,7 @@ mm_answer_gss_userok(struct ssh *ssh, int sock, struct sshbuf *m)
 	if (!options.gss_authentication)
 		fatal_f("GSSAPI authentication not enabled");
 
-	authenticated = authctxt->valid && ssh_gssapi_userok(authctxt->user);
+	authenticated = authctxt->valid && ssh_gssapi_userok(authctxt->pw);
 
 	sshbuf_reset(m);
 	if ((r = sshbuf_put_u32(m, authenticated)) != 0)
